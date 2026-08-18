@@ -2147,10 +2147,12 @@ class HindsightMemoryProvider(MemoryProvider):
         # only fires on turns that actually persist.
         self._emit_saving_indicator()
         self._retain_queue.put(_do_retain)
-        # Advance the append watermark only after the delta is queued, so a
-        # later retain doesn't re-ship turns we've already handed to the writer.
-        if update_mode == "append":
-            self._last_retained_turn_count = len(self._session_turns)
+        # Advance the retain watermark (for append-capable APIs, the delta
+        # since the last marker is what ships; for overwrite APIs the full
+        # session is re-sent each time). Tracking it unconditionally also
+        # lets the shutdown flush know when nothing new needs persisting, so
+        # a completed retain is never re-shipped at process exit.
+        self._last_retained_turn_count = len(self._session_turns)
 
     def _emit_saving_indicator(self) -> None:
         """Surface a model-independent "saving to memory" status line.
@@ -2292,20 +2294,9 @@ class HindsightMemoryProvider(MemoryProvider):
         # everything before mutating self._* so metadata + tags + doc_id
         # all reference the old session consistently.
         if self._session_turns:
-            old_turns = list(self._session_turns)
             old_session_id = self._session_id
             old_parent_session_id = self._parent_session_id
             old_turn_index = self._turn_index
-            old_metadata = self._build_metadata(
-                message_count=len(old_turns) * 2,
-                turn_index=old_turn_index,
-            )
-            old_lineage_tags: list[str] = []
-            if old_session_id:
-                old_lineage_tags.append(f"session:{old_session_id}")
-            if old_parent_session_id:
-                old_lineage_tags.append(f"parent:{old_parent_session_id}")
-            old_content = "[" + ",".join(old_turns) + "]"
             # Resolve doc_id + update_mode against the OLD session BEFORE
             # we rotate _session_id, so the flush lands in the old
             # session's document either way (legacy: per-process unique;
@@ -2313,44 +2304,68 @@ class HindsightMemoryProvider(MemoryProvider):
             old_document_id, old_update_mode = self._resolve_retain_target(
                 self._document_id
             )
+            # Only flush turns a completed retain hasn't already persisted.
+            # The watermark tracks that for both APIs: on append-capable
+            # servers ship just the delta since the last boundary (the
+            # server appends); on overwrite APIs re-send the whole session
+            # because each retain replaces the document. Skip entirely when
+            # nothing new is buffered so we never re-ship / duplicate
+            # already-retained turns at switch time.
+            turns_since_retain = self._session_turns[self._last_retained_turn_count:]
+            if turns_since_retain:
+                old_turns = (
+                    turns_since_retain
+                    if old_update_mode == "append"
+                    else list(self._session_turns)
+                )
+                old_metadata = self._build_metadata(
+                    message_count=len(old_turns) * 2,
+                    turn_index=old_turn_index,
+                )
+                old_lineage_tags: list[str] = []
+                if old_session_id:
+                    old_lineage_tags.append(f"session:{old_session_id}")
+                if old_parent_session_id:
+                    old_lineage_tags.append(f"parent:{old_parent_session_id}")
+                old_content = "[" + ",".join(old_turns) + "]"
 
-            def _flush():
-                try:
-                    item = self._build_retain_kwargs(
-                        old_content,
-                        context=self._retain_context,
-                        metadata=old_metadata,
-                        tags=old_lineage_tags or None,
-                    )
-                    item.pop("bank_id", None)
-                    item.pop("retain_async", None)
-                    if old_update_mode is not None:
-                        item["update_mode"] = old_update_mode
-                    logger.debug(
-                        "Hindsight flush-on-switch: bank=%s, doc=%s, mode=%s, num_turns=%d",
-                        self._bank_id, old_document_id, old_update_mode, len(old_turns),
-                    )
-                    self._run_hindsight_operation(
-                        lambda client: client.aretain_batch(
-                            bank_id=self._bank_id,
-                            items=[item],
-                            document_id=old_document_id,
-                            retain_async=self._retain_async,
+                def _flush():
+                    try:
+                        item = self._build_retain_kwargs(
+                            old_content,
+                            context=self._retain_context,
+                            metadata=old_metadata,
+                            tags=old_lineage_tags or None,
                         )
-                    )
-                except Exception as e:
-                    logger.warning("Hindsight flush-on-switch failed: %s", e, exc_info=True)
+                        item.pop("bank_id", None)
+                        item.pop("retain_async", None)
+                        if old_update_mode is not None:
+                            item["update_mode"] = old_update_mode
+                        logger.debug(
+                            "Hindsight flush-on-switch: bank=%s, doc=%s, mode=%s, num_turns=%d",
+                            self._bank_id, old_document_id, old_update_mode, len(old_turns),
+                        )
+                        self._run_hindsight_operation(
+                            lambda client: client.aretain_batch(
+                                bank_id=self._bank_id,
+                                items=[item],
+                                document_id=old_document_id,
+                                retain_async=self._retain_async,
+                            )
+                        )
+                    except Exception as e:
+                        logger.warning("Hindsight flush-on-switch failed: %s", e, exc_info=True)
 
-            # Route the flush through the same writer queue sync_turn
-            # uses. That serializes it behind any still-queued retains
-            # from the old session (FIFO by document_id), avoids racing
-            # two threads on aretain_batch against the same document, and
-            # keeps shutdown's drain semantics intact. Skip enqueue if
-            # shutdown has already fired — the writer is draining/gone.
-            if not self._shutting_down.is_set():
-                self._ensure_writer()
-                self._register_atexit()
-                self._retain_queue.put(_flush)
+                # Route the flush through the same writer queue sync_turn
+                # uses. That serializes it behind any still-queued retains
+                # from the old session (FIFO by document_id), avoids racing
+                # two threads on aretain_batch against the same document,
+                # and keeps shutdown's drain semantics intact. Skip enqueue
+                # if shutdown has already fired — the writer is draining/gone.
+                if not self._shutting_down.is_set():
+                    self._ensure_writer()
+                    self._register_atexit()
+                    self._retain_queue.put(_flush)
 
         # 2. Drain any in-flight prefetch from the old session and drop
         # its cached result so the new session doesn't see stale recall.
@@ -2376,6 +2391,75 @@ class HindsightMemoryProvider(MemoryProvider):
 
     def shutdown(self) -> None:
         logger.debug("Hindsight shutdown: stopping writer + waiting for background threads")
+        # Flush any turns buffered since the last retain boundary. With
+        # retain_every_n_turns > 1 sync_turn only persists at each multiple
+        # of N, so without this the final partial block (up to N-1 turns) is
+        # silently lost on process exit — the same data-loss class the
+        # session-switch flush already handles (see the comment at
+        # on_session_switch, hermes-agent#6672). Enqueue BEFORE the sentinel
+        # so the writer drains it before exiting. Respect the append
+        # watermark so a completed retain is never re-shipped (mirrors
+        # sync_turn's delta selection).
+        if self._session_turns:
+            document_id, update_mode = self._resolve_retain_target(self._document_id)
+            # Only flush turns we haven't already handed to a completed
+            # retain (the watermark tracks that for both append and
+            # overwrite APIs). Skip entirely when a boundary retain already
+            # covered every buffered turn — never re-ship at process exit.
+            turns_since_retain = self._session_turns[self._last_retained_turn_count:]
+            if turns_since_retain:
+                # Append-capable APIs just ship the delta (the server
+                # appends). Overwrite APIs must re-send the whole session,
+                # since each retain replaces the document.
+                if update_mode == "append":
+                    turns_to_retain = turns_since_retain
+                else:
+                    turns_to_retain = list(self._session_turns)
+                content = "[" + ",".join(turns_to_retain) + "]"
+                metadata = self._build_metadata(
+                    message_count=len(turns_to_retain) * 2,
+                    turn_index=self._turn_index,
+                )
+                lineage_tags: list[str] = []
+                if self._session_id:
+                    lineage_tags.append(f"session:{self._session_id}")
+                if self._parent_session_id:
+                    lineage_tags.append(f"parent:{self._parent_session_id}")
+                num_turns = len(turns_to_retain)
+
+                def _flush() -> None:
+                    try:
+                        item = self._build_retain_kwargs(
+                            content,
+                            context=self._retain_context,
+                            metadata=metadata,
+                            tags=lineage_tags or None,
+                        )
+                        item.pop("bank_id", None)
+                        item.pop("retain_async", None)
+                        if update_mode is not None:
+                            item["update_mode"] = update_mode
+                        logger.debug(
+                            "Hindsight flush-on-shutdown: bank=%s, doc=%s, mode=%s, num_turns=%d",
+                            self._bank_id, document_id, update_mode, num_turns,
+                        )
+                        self._run_hindsight_operation(
+                            lambda client: client.aretain_batch(
+                                bank_id=self._bank_id,
+                                items=[item],
+                                document_id=document_id,
+                                retain_async=self._retain_async,
+                            )
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            "Hindsight flush-on-shutdown failed: %s", e, exc_info=True
+                        )
+
+                self._ensure_writer()
+                self._register_atexit()
+                self._retain_queue.put(_flush)
+
         # Stop accepting new retain jobs first so anyone still calling
         # sync_turn() during teardown is dropped, not enqueued.
         self._shutting_down.set()

@@ -89,3 +89,27 @@ def test_exit_backstop_releases_pid_file_and_runtime_lock(monkeypatch):
     assert exc_info.value.code == 78
     remove_pid.assert_called_once_with()
     release_lock.assert_called_once_with()
+
+
+def test_exit_backstop_flushes_tui_sessions(monkeypatch):
+    """os._exit bypasses atexit, so the atexit-registered _shutdown_sessions
+    (tui_gateway/server.py) never runs on the gateway exit path — silently
+    dropping memory turns buffered under retain_every_n_turns > 1 on every
+    gateway restart/update (the Hindsight flush-on-shutdown data-loss class).
+
+    entry.py already finalizes sessions explicitly before its hard-exit timer;
+    the gateway's force-exit backstop must do the same so TUI/desktop session
+    buffers reach the memory provider before the process dies.
+    """
+    shutdown_sessions = Mock()
+    monkeypatch.setattr(
+        "tui_gateway.server._shutdown_sessions", shutdown_sessions
+    )
+    monkeypatch.setattr(gateway_run.os, "_exit", _raise_exit)
+    monkeypatch.setattr(gateway_run.sys, "stdout", SimpleNamespace(flush=Mock()))
+    monkeypatch.setattr(gateway_run.sys, "stderr", SimpleNamespace(flush=Mock()))
+
+    with pytest.raises(_ExitCalled):
+        gateway_run._exit_after_graceful_shutdown(0)
+
+    shutdown_sessions.assert_called_once_with()

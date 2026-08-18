@@ -1212,6 +1212,168 @@ class TestUpdateModeAppendCapability:
 
 
 # ---------------------------------------------------------------------------
+# shutdown() — flush of the last partial retain block
+# ---------------------------------------------------------------------------
+
+
+class TestShutdownBufferFlush:
+    """shutdown() must persist turns buffered since the last retain boundary
+    (retain_every_n_turns > 1), and must NOT re-ship turns a completed retain
+    already persisted — the same data-loss class the session-switch flush
+    covers, handled here at the shutdown lifecycle event."""
+
+    @staticmethod
+    def _force_append(monkeypatch):
+        from plugins.memory.hindsight import (
+            _append_capability_cache,
+            _append_capability_lock,
+        )
+        with _append_capability_lock:
+            _append_capability_cache.clear()
+        monkeypatch.setattr(
+            "plugins.memory.hindsight._fetch_hindsight_api_version",
+            lambda *a, **kw: "0.5.6",
+        )
+
+    @staticmethod
+    def _force_legacy(monkeypatch):
+        from plugins.memory.hindsight import (
+            _append_capability_cache,
+            _append_capability_lock,
+        )
+        with _append_capability_lock:
+            _append_capability_cache.clear()
+        monkeypatch.setattr(
+            "plugins.memory.hindsight._fetch_hindsight_api_version",
+            lambda *a, **kw: None,
+        )
+
+    def test_shutdown_flushes_buffered_turns_when_retain_every_n_gt_1(
+        self, provider_with_config, monkeypatch
+    ):
+        """With retain_every_n_turns=3 and only 2 turns buffered (no boundary
+        hit), shutdown() must persist those 2 turns into the session document
+        instead of silently losing them."""
+        self._force_append(monkeypatch)
+        p = provider_with_config(retain_every_n_turns=3, retain_async=False)
+        client = p._client
+
+        p.sync_turn("turn1-user", "turn1-asst")
+        p.sync_turn("turn2-user", "turn2-asst")
+        client.aretain_batch.assert_not_called()
+
+        p.shutdown()
+        client.aretain_batch.assert_called_once()
+        kw = client.aretain_batch.call_args.kwargs
+        assert kw["document_id"] == "test-session"
+        item = kw["items"][0]
+        assert item["update_mode"] == "append"
+        flat = json.dumps(item["content"])
+        assert "turn1-user" in flat
+        assert "turn2-user" in flat
+        assert "session:test-session" in item["tags"]
+
+    def test_shutdown_does_not_reship_already_retained_turns_at_boundary(
+        self, provider_with_config, monkeypatch
+    ):
+        """At an exact retain boundary the watermark must stay respected: the
+        shutdown flush only ships the partial block since the boundary, never
+        the turns a completed retain already persisted (no re-ship / dup)."""
+        self._force_append(monkeypatch)
+        p = provider_with_config(retain_every_n_turns=3, retain_async=False)
+        client = p._client
+
+        # Turn 3 hits the boundary → retain dispatched, watermark advances.
+        p.sync_turn("t1-user", "t1-asst")
+        p.sync_turn("t2-user", "t2-asst")
+        p.sync_turn("t3-user", "t3-asst")
+        p._retain_queue.join()
+        assert client.aretain_batch.call_count == 1
+
+        # One more buffered turn — the partial block beyond the boundary.
+        p.sync_turn("t4-user", "t4-asst")
+        p.shutdown()
+
+        # Exactly one extra aretain_batch, carrying ONLY the partial block.
+        assert client.aretain_batch.call_count == 2
+        last_kw = client.aretain_batch.call_args_list[-1].kwargs
+        flat = json.dumps(last_kw["items"][0]["content"])
+        assert "t4-user" in flat
+        assert "t1-user" not in flat
+        assert "t2-user" not in flat
+        assert "t3-user" not in flat
+
+    def test_shutdown_no_extra_flush_when_retain_every_n_1(
+        self, provider, monkeypatch
+    ):
+        """Counter-test: default retain_every_n_turns=1 retains every turn
+        immediately, so shutdown must not issue an extra aretain_batch (the
+        watermark already covers every buffered turn)."""
+        self._force_legacy(monkeypatch)
+        p = provider
+        client = p._client
+        p.sync_turn("a", "b")
+        p.sync_turn("c", "d")
+        p._retain_queue.join()
+        before = client.aretain_batch.call_count
+        assert before == 2
+
+        p.shutdown()
+        assert client.aretain_batch.call_count == before
+
+
+class TestSessionSwitchBufferFlushNoReship:
+    """The session-switch flush must also respect the append watermark:
+    once a boundary retain persisted turns 1..N, a later switch must only
+    flush the partial block since the boundary — re-shipping the whole
+    buffer would duplicate already-retained turns in the document (same
+    data-loss/dup class as shutdown)."""
+
+    @staticmethod
+    def _force_append(monkeypatch):
+        from plugins.memory.hindsight import (
+            _append_capability_cache,
+            _append_capability_lock,
+        )
+        with _append_capability_lock:
+            _append_capability_cache.clear()
+        monkeypatch.setattr(
+            "plugins.memory.hindsight._fetch_hindsight_api_version",
+            lambda *a, **kw: "0.5.6",
+        )
+
+    def test_switch_flush_does_not_reship_retained_turns(
+        self, provider_with_config, monkeypatch
+    ):
+        self._force_append(monkeypatch)
+        p = provider_with_config(retain_every_n_turns=3, retain_async=False)
+        client = p._client
+
+        # Turn 3 hits the boundary -> retain dispatched, watermark advances.
+        p.sync_turn("t1-user", "t1-asst")
+        p.sync_turn("t2-user", "t2-asst")
+        p.sync_turn("t3-user", "t3-asst")
+        p._retain_queue.join()
+        assert client.aretain_batch.call_count == 1
+
+        # One more buffered turn, then a session switch.
+        p.sync_turn("t4-user", "t4-asst")
+        p.on_session_switch(
+            "new-sid", parent_session_id="test-session", reset=True
+        )
+        p._retain_queue.join()
+
+        # Exactly one extra aretain_batch, carrying ONLY the partial block.
+        assert client.aretain_batch.call_count == 2
+        last_kw = client.aretain_batch.call_args_list[-1].kwargs
+        flat = json.dumps(last_kw["items"][0]["content"])
+        assert "t4-user" in flat
+        assert "t1-user" not in flat
+        assert "t2-user" not in flat
+        assert "t3-user" not in flat
+
+
+# ---------------------------------------------------------------------------
 # System prompt tests
 # ---------------------------------------------------------------------------
 

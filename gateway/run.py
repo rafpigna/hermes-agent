@@ -30408,6 +30408,19 @@ def _exit_after_graceful_shutdown(exit_code: int) -> None:
         mark_exited(exit_code, reason="graceful_shutdown")
     except Exception:
         pass
+    # Flush live TUI/desktop sessions BEFORE the hard exit. _shutdown_sessions
+    # (which finalizes each session, notifying memory providers so buffered
+    # turns reach Hindsight etc.) is atexit-registered in tui_gateway/server.py
+    # — but os._exit below bypasses atexit, so without this explicit call the
+    # buffers die with the process on every gateway restart/update. Mirrors
+    # tui_gateway/entry.py's explicit finalize-before-exit. Best-effort:
+    # the tui_gateway module may not be loaded on pure messaging-gateway runs.
+    try:
+        from tui_gateway.server import _shutdown_sessions
+
+        _shutdown_sessions()
+    except Exception:
+        pass
     # Drain the async log queue: os._exit bypasses atexit, so the listener's
     # atexit drain won't fire. Use drain_log_queue() (bounded, no restart), NOT
     # flush_log_queue(): if the listener is wedged on the rotation lock — the

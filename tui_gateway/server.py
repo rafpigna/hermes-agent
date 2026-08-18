@@ -833,6 +833,29 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
         except Exception:
             pass
 
+    # Notify memory providers that the session is ending so buffered turns
+    # are flushed. Hindsight's flush lives in on_session_switch (it has no
+    # on_session_end), so this mirrors cli.py's /new path (#6672): without
+    # it, turns buffered under retain_every_n_turns > 1 are silently lost
+    # when the desktop app closes the session. Skip gateway-owned sessions —
+    # the TUI is only a viewer there and must not flush memory the gateway
+    # still owns (#60609).
+    if _tui_owns_lifecycle:
+        try:
+            mm = getattr(agent, "_memory_manager", None) if agent is not None else None
+            if mm is not None:
+                mm.on_session_switch(
+                    session_id or "",
+                    parent_session_id="",
+                    reset=True,
+                    reason=f"session_close:{end_reason}",
+                )
+        except Exception:
+            logger.debug(
+                "memory manager on_session_switch failed during finalize",
+                exc_info=True,
+            )
+
     # A session's in-flight async delegations end WITH the session (#55578):
     # once nobody owns the return address, a still-running background subagent
     # can only burn tokens and park an orphaned completion on the shared
@@ -6660,6 +6683,28 @@ def _reset_session_agent(sid: str, session: dict) -> dict:
         # a rebuild can't resurrect them. (Global process state is still never
         # touched — see the cross-session-contamination note in
         # _apply_model_switch.)
+        #
+        # The OLD agent may still hold buffered memory turns (retain_every_n
+        # > 1): notify its memory manager BEFORE swapping in the fresh agent
+        # so Hindsight (and other providers) flush under the old session
+        # identifiers. Mirrors cli.py's /new hook (#6672); without it the
+        # buffered turns die with the discarded agent object.
+        old_agent = session.get("agent")
+        if old_agent is not None:
+            try:
+                mm = getattr(old_agent, "_memory_manager", None)
+                if mm is not None:
+                    mm.on_session_switch(
+                        session["session_key"],
+                        parent_session_id="",
+                        reset=True,
+                        reason="new_session",
+                    )
+            except Exception:
+                logger.debug(
+                    "memory manager on_session_switch failed during reset",
+                    exc_info=True,
+                )
         session.pop("model_override", None)
         session.pop("create_reasoning_override", None)
         session.pop("create_service_tier_override", None)
